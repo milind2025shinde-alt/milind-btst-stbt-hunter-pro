@@ -13,16 +13,24 @@ scan_lock = threading.Lock()
 CANDIDATE_FILE = os.getenv("CANDIDATE_FILE", "btst_stbt_candidates.json")
 scan_state = {"id":None,"state":"idle","side":"BTST","started":None,"finished":None,"results":[],"errors":[],"scanned":0,"total":0,"success_count":0,"error_count":0,"provider":"TejHQ OHLCV EOD (keyless)"}
 
+def candidate_path(side):
+    base, ext = os.path.splitext(CANDIDATE_FILE)
+    return f"{base}_{side.lower()}{ext or '.json'}"
+
 def save_candidates(side, results, scan_date):
     try:
         payload = {"scan_date": scan_date, "side": side, "candidates": results[:10]}
-        with open(CANDIDATE_FILE, "w", encoding="utf-8") as f: json.dump(payload, f, indent=2)
+        with open(candidate_path(side), "w", encoding="utf-8") as f: json.dump(payload, f, indent=2)
     except Exception as e: logging.warning("Candidate save failed: %s", e)
 
-def load_candidates():
+def load_candidates(side=None):
+    if side in ("BTST", "STBT"):
+        path = candidate_path(side)
+    else:
+        path = CANDIDATE_FILE  # backward-compatible legacy endpoint
     try:
-        with open(CANDIDATE_FILE, "r", encoding="utf-8") as f: return json.load(f)
-    except Exception: return {"scan_date":None,"side":None,"candidates":[]}
+        with open(path, "r", encoding="utf-8") as f: return json.load(f)
+    except Exception: return {"scan_date":None,"side":side,"candidates":[]}
 
 def fetch_ohlcv(symbol):
     url = f"{TEJ_BASE}/ohlcv/nse/{symbol}"
@@ -120,6 +128,7 @@ def fetch_intraday(symbol):
     df=pd.DataFrame({"timestamp":pd.to_datetime(ts,unit="s",utc=True).tz_convert("Asia/Kolkata"),"open":quote.get("open",[]),"high":quote.get("high",[]),"low":quote.get("low",[]),"close":quote.get("close",[]),"volume":quote.get("volume",[])})
     df=df.dropna(subset=["open","high","low","close"]).reset_index(drop=True)
     if df.empty: raise RuntimeError("Intraday rows are empty")
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
     return df, float(result.get("meta",{}).get("previousClose",0) or 0)
 
 def analyze_opening(candidate):
@@ -127,6 +136,10 @@ def analyze_opening(candidate):
     df,prev_close=fetch_intraday(symbol); today=df.timestamp.dt.date.iloc[-1]
     today_df=df[df.timestamp.dt.date==today].copy()
     if today_df.empty: raise RuntimeError("No today's candles")
+    # Only evaluate fully closed 5-minute bars. Yahoo timestamps are bar-start times.
+    now_ist=pd.Timestamp.now(tz="Asia/Kolkata")
+    today_df=today_df[today_df.timestamp + pd.Timedelta(minutes=5) <= now_ist].copy()
+    if today_df.empty: raise RuntimeError("No completed 5-minute candles yet; WAIT")
     open_price=float(today_df.open.iloc[0]); last=float(today_df.close.iloc[-1]); day_high=float(today_df.high.max()); day_low=float(today_df.low.min())
     if prev_close<=0: prev_close=float(candidate["price"])
     gap_pct=(open_price/prev_close-1)*100 if prev_close else 0
@@ -142,7 +155,8 @@ def analyze_opening(candidate):
     if side=="BTST":
         checks=[last>vwap, last>or_high, bull_candle and opening_ready]
         reasons.extend(["Price above VWAP" if checks[0] else "Price below/at VWAP", "15m opening-range breakout" if checks[1] and opening_ready else "Opening-range breakout not confirmed (wait for 3 bars)", "Bullish confirmation candle" if checks[2] else "Bullish candle confirmation missing"])
-        if gap_risk: status="GAP RISK"
+        if not opening_ready: status="WAIT"
+        elif gap_risk: status="GAP RISK"
         elif all(checks): status="READY"
         else: status="WAIT"
         risk=max(last-float(candidate["stop_loss"]),last*0.005)
@@ -150,7 +164,8 @@ def analyze_opening(candidate):
     else:
         checks=[last<vwap, last<or_low, bear_candle and opening_ready]
         reasons.extend(["Price below VWAP" if checks[0] else "Price above/at VWAP", "15m opening-range breakdown" if checks[1] and opening_ready else "Opening-range breakdown not confirmed (wait for 3 bars)", "Bearish confirmation candle" if checks[2] else "Bearish candle confirmation missing"])
-        if gap_risk: status="GAP RISK"
+        if not opening_ready: status="WAIT"
+        elif gap_risk: status="GAP RISK"
         elif all(checks): status="READY"
         else: status="WAIT"
         risk=max(float(candidate["stop_loss"])-last,last*0.005)
@@ -161,11 +176,11 @@ def analyze_opening(candidate):
 @app.route("/")
 def home():
     return '''<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>MILIND BTST/STBT HUNTER PRO</title><style>
-body{margin:0;background:#0b1220;color:#e9f0ff;font-family:Arial}header{padding:18px;background:#121d31;border-bottom:1px solid #283852}h1{font-size:20px;margin:0;color:#67d6ff}.sub{color:#9fb2cc;font-size:12px;margin-top:5px}main{padding:14px;max-width:850px;margin:auto}.controls{display:flex;gap:10px;margin:12px 0}button{border:0;border-radius:10px;padding:14px;flex:1;font-weight:bold;color:#08121f;background:#67d6ff}button.secondary{background:#ffb86b}button.opening{background:#8fe0a7}.status{background:#131e31;padding:12px;border-radius:12px;margin:12px 0;color:#a9bdd8}.card{background:#142139;border:1px solid #253752;border-radius:12px;padding:13px;margin:10px 0}.row{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}.symbol{font-size:17px;font-weight:bold}.score{color:#67d6ff;font-weight:bold}small{color:#a7bad4}.pill{font-size:11px;background:#263852;padding:4px 7px;border-radius:7px}.good{color:#72e2a5}.bad{color:#ff8d94}.strong{color:#72e2a5;font-weight:bold}.watch{color:#ffd36a;font-weight:bold}.weak{color:#ff9a9a;font-weight:bold}.elite{color:#c8a7ff;font-weight:bold}.errors{background:#1b2435;padding:12px;border-radius:10px;margin-top:12px}summary{cursor:pointer;font-weight:bold}.topbox{border:1px solid #8fe0a7;background:#182b2b;padding:12px;border-radius:12px;margin:10px 0}.rank{color:#ffdc80;font-weight:bold}.openingcard{border-color:#4d9dbd}.muted{color:#91a6c2}</style></head><body><header><h1>MILIND BTST/STBT HUNTER PRO</h1><div class="sub">EOD candidates • Top 5 ranking • Next-day gap & 5-minute confirmation</div></header><main><div class="controls"><button onclick="startScan('BTST')">SCAN BTST</button><button class="secondary" onclick="startScan('STBT')">SCAN STBT</button></div><div class="controls"><button class="opening" onclick="checkOpening()">CHECK OPENING CONFIRMATION</button></div><div id="status" class="status">Ready. Run EOD scan after market close. Next day, check opening confirmation during market hours.</div><div id="results"></div><div id="opening"></div><div id="errors"></div>
+body{margin:0;background:#0b1220;color:#e9f0ff;font-family:Arial}header{padding:18px;background:#121d31;border-bottom:1px solid #283852}h1{font-size:20px;margin:0;color:#67d6ff}.sub{color:#9fb2cc;font-size:12px;margin-top:5px}main{padding:14px;max-width:850px;margin:auto}.controls{display:flex;gap:10px;margin:12px 0}button{border:0;border-radius:10px;padding:14px;flex:1;font-weight:bold;color:#08121f;background:#67d6ff}button.secondary{background:#ffb86b}button.opening{background:#8fe0a7}.status{background:#131e31;padding:12px;border-radius:12px;margin:12px 0;color:#a9bdd8}.card{background:#142139;border:1px solid #253752;border-radius:12px;padding:13px;margin:10px 0}.row{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}.symbol{font-size:17px;font-weight:bold}.score{color:#67d6ff;font-weight:bold}small{color:#a7bad4}.pill{font-size:11px;background:#263852;padding:4px 7px;border-radius:7px}.good{color:#72e2a5}.bad{color:#ff8d94}.strong{color:#72e2a5;font-weight:bold}.watch{color:#ffd36a;font-weight:bold}.weak{color:#ff9a9a;font-weight:bold}.elite{color:#c8a7ff;font-weight:bold}.errors{background:#1b2435;padding:12px;border-radius:10px;margin-top:12px}summary{cursor:pointer;font-weight:bold}.topbox{border:1px solid #8fe0a7;background:#182b2b;padding:12px;border-radius:12px;margin:10px 0}.rank{color:#ffdc80;font-weight:bold}.openingcard{border-color:#4d9dbd}.muted{color:#91a6c2}</style></head><body><header><h1>MILIND BTST/STBT HUNTER PRO</h1><div class="sub">EOD candidates • Top 5 ranking • Next-day gap & 5-minute confirmation</div></header><main><div class="controls"><button onclick="startScan('BTST')">SCAN BTST</button><button class="secondary" onclick="startScan('STBT')">SCAN STBT</button></div><div class="controls"><button class="opening" onclick="checkOpening('BTST')">CHECK BTST OPENING</button><button class="opening" onclick="checkOpening('STBT')">CHECK STBT OPENING</button></div><div id="status" class="status">Ready. Run EOD scan after market close. Next day, check opening confirmation during market hours.</div><div id="results"></div><div id="opening"></div><div id="errors"></div>
 <script>let activeId=null,busy=false;const setupClass=s=>s==='ELITE'?'elite':s==='STRONG'?'strong':s==='GOOD'?'good':s==='WATCH'?'watch':'weak';async function startScan(side){if(busy){alert('Scan already running. Wait for it to finish.');return;}document.getElementById('results').innerHTML='';document.getElementById('opening').innerHTML='';document.getElementById('errors').innerHTML='';document.getElementById('status').innerText='Starting '+side+' scan…';try{let r=await fetch('/api/scan/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({side})});let d=await r.json();if(!r.ok){document.getElementById('status').innerText=d.error||'Cannot start';return;}activeId=d.id;busy=true;poll();}catch(e){busy=false;document.getElementById('status').innerText='Network error: '+e;}}
 function renderCandidates(items,side){let top=items.filter(x=>x.score>=65).slice(0,5);let topCard=top.length?`<div class="topbox"><div class="rank">🏆 TOP ${side} PICKS (Score 65+)</div><p>${top.map((x,i)=>`${i+1}. <b>${x.symbol}</b> — ${x.score}/100 (${x.setup})`).join('<br>')}</p></div>`:'';return topCard+(items||[]).map(x=>`<div class="card"><div class="row"><span class="symbol">${x.symbol}</span><span class="score">Score ${x.score}/100</span><span class="${setupClass(x.setup)}">${x.setup}</span></div><div class="row"><span>₹${x.price} <span class="${x.change_pct>=0?'good':'bad'}">${x.change_pct}%</span></span><span class="pill">${x.signal}</span></div><small>RSI ${x.rsi} • RelVol ${x.relvol} • EMA20 ${x.ema20} • EMA50 ${x.ema50} • ATR ${x.atr14}</small><div class="row"><span>Entry ₹${x.entry}</span><span class="bad">SL ₹${x.stop_loss}</span></div><div class="row"><span class="good">Target 1 ₹${x.target1} (R:R ${x.rr1})</span><span class="good">Target 2 ₹${x.target2} (R:R ${x.rr2})</span></div><p>${(x.reasons||[]).join(' · ')||'No criteria matched'}</p><small>Data date: ${x.data_date}</small></div>`).join('');}
 async function poll(){if(!activeId)return;try{let r=await fetch('/api/scan/status?id='+encodeURIComponent(activeId));let d=await r.json();document.getElementById('status').innerText=`${d.side} • ${d.state} • ${d.scanned}/${d.total} scanned • success ${d.success_count} • errors ${d.error_count} • ${d.provider}`;document.getElementById('results').innerHTML=renderCandidates(d.results||[],d.side);document.getElementById('errors').innerHTML=d.state==='completed'?`<details class="errors"><summary>Data errors (${(d.errors||[]).length}) — tap to view</summary>${(d.errors||[]).map(e=>`<p><b>${e.symbol}</b>: ${e.error}</p>`).join('')}</details>`:'';if(d.state==='running')setTimeout(poll,1800);else busy=false;}catch(e){busy=false;document.getElementById('status').innerText='Polling error: '+e;}}
-async function checkOpening(){document.getElementById('opening').innerHTML='Checking intraday data…';try{let r=await fetch('/api/opening/check',{method:'POST'});let d=await r.json();if(!r.ok){document.getElementById('opening').innerHTML=`<div class="card">${d.error||'Opening check failed'}</div>`;return;}document.getElementById('opening').innerHTML=`<div class="topbox"><b>Opening Analyzer — ${d.scan_date||'Saved candidates'} (${d.side||''})</b><br><small>Refresh manually as candles develop. Yahoo 5m feed may be delayed/limited.</div>`+(d.results||[]).map(x=>`<div class="card openingcard"><div class="row"><b class="symbol">${x.symbol}</b><b class="${x.status==='READY'?'strong':x.status==='GAP RISK'?'bad':'watch'}">${x.status}</b></div><div class="row"><span>Previous Close ₹${x.previous_close}</span><span>Open ₹${x.open} (Gap ${x.gap_pct}%)</span></div><div class="row"><span>Last ₹${x.last_price}</span><span>VWAP ₹${x.vwap}</span></div><div class="row"><span>15m OR High ₹${x.opening_range_high}</span><span>OR Low ₹${x.opening_range_low}</span></div><div class="row"><span>Entry ₹${x.entry}</span><span class="bad">SL ₹${x.stop_loss}</span></div><div class="row"><span class="good">Target 1 ₹${x.target1}</span><span class="good">Target 2 ₹${x.target2}</span></div><p>${x.reasons.join(' · ')}</p><small>${x.checked_at} • ${x.data_provider}</small></div>`).join('')+(d.errors&&d.errors.length?`<details class="errors"><summary>Opening data errors (${d.errors.length})</summary>${d.errors.map(e=>`<p><b>${e.symbol}</b>: ${e.error}</p>`).join('')}</details>`:'');}catch(e){document.getElementById('opening').innerHTML=`<div class="card">Request error: ${e}</div>`;}}
+async function checkOpening(side){document.getElementById('opening').innerHTML='Checking intraday data…';try{let r=await fetch('/api/opening/check?side='+side,{method:'POST'});let d=await r.json();if(!r.ok){document.getElementById('opening').innerHTML=`<div class="card">${d.error||'Opening check failed'}</div>`;return;}document.getElementById('opening').innerHTML=`<div class="topbox"><b>Opening Analyzer — ${d.scan_date||'Saved candidates'} (${d.side||''})</b><br><small>Refresh manually as candles develop. Yahoo 5m feed may be delayed/limited.</div>`+(d.results||[]).map(x=>`<div class="card openingcard"><div class="row"><b class="symbol">${x.symbol}</b><b class="${x.status==='READY'?'strong':x.status==='GAP RISK'?'bad':'watch'}">${x.status}</b></div><div class="row"><span>Previous Close ₹${x.previous_close}</span><span>Open ₹${x.open} (Gap ${x.gap_pct}%)</span></div><div class="row"><span>Last ₹${x.last_price}</span><span>VWAP ₹${x.vwap}</span></div><div class="row"><span>15m OR High ₹${x.opening_range_high}</span><span>OR Low ₹${x.opening_range_low}</span></div><div class="row"><span>Entry ₹${x.entry}</span><span class="bad">SL ₹${x.stop_loss}</span></div><div class="row"><span class="good">Target 1 ₹${x.target1}</span><span class="good">Target 2 ₹${x.target2}</span></div><p>${x.reasons.join(' · ')}</p><small>${x.checked_at} • ${x.data_provider}</small></div>`).join('')+(d.errors&&d.errors.length?`<details class="errors"><summary>Opening data errors (${d.errors.length})</summary>${d.errors.map(e=>`<p><b>${e.symbol}</b>: ${e.error}</p>`).join('')}</details>`:'');}catch(e){document.getElementById('opening').innerHTML=`<div class="card">Request error: ${e}</div>`;}}
 </script></main></body></html>'''
 
 @app.route("/api/scan/start",methods=["POST"])
@@ -188,12 +203,14 @@ def scan_status():
 
 
 @app.route("/api/opening/candidates")
-def opening_candidates(): return jsonify(load_candidates())
+def opening_candidates(): return jsonify({"BTST":load_candidates("BTST"),"STBT":load_candidates("STBT")})
 
 
 @app.route("/api/opening/check",methods=["POST"])
 def opening_check():
-    saved=load_candidates(); candidates=saved.get("candidates",[])
+    side=request.args.get("side","BTST").upper()
+    if side not in ("BTST","STBT"): return jsonify({"error":"side must be BTST or STBT"}),400
+    saved=load_candidates(side); candidates=saved.get("candidates",[])
     if not candidates: return jsonify({"error":"No saved EOD candidates. Run BTST or STBT EOD scan first."}),400
     results,errors=[],[]
     for c in candidates[:10]:
