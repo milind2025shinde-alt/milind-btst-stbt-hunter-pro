@@ -1,186 +1,146 @@
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify
+import os, threading, time, logging
+from datetime import datetime
 import pandas as pd
 import requests
-import os, time, threading, logging
-from datetime import datetime, timedelta
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
 UNIVERSE = [
-    "RELIANCE","HDFCBANK","ICICIBANK","SBIN","INFY","TCS","LT","BHARTIARTL","ITC","AXISBANK",
-    "KOTAKBANK","HINDUNILVR","BAJFINFINANCE","BAJAJFINSV","MARUTI","M&M","TATAMOTORS","TATASTEEL",
-    "JSWSTEEL","SUNPHARMA","NTPC","POWERGRID","ONGC","COALINDIA","ADANIPORTS","ADANIENT","ULTRACEMCO",
-    "GRASIM","CIPLA","DRREDDY","WIPRO","HCLTECH","TECHM","TRENT","TITAN","INDUSINDBK","NESTLEIND",
-    "ASIANPAINT","EICHERMOT","HEROMOTOCO","TVSMOTOR","BEL","HAL","IRCTC","DLF","VBL","ZOMATO","JIOFIN","PFC","RECLTD"
+    "RELIANCE","HDFCBANK","ICICIBANK","SBIN","INFY","TCS","LT","BHARTIARTL",
+    "ITC","AXISBANK","KOTAKBANK","BAJFINANCE","HINDUNILVR","MARUTI","TATAMOTORS",
+    "TATASTEEL","JSWSTEEL","SUNPHARMA","NTPC","POWERGRID","ONGC","COALINDIA",
+    "ADANIENT","ADANIPORTS","WIPRO","TECHM","HCLTECH","ULTRACEMCO","TITAN",
+    "ASIANPAINT","M&M","BAJAJFINSV","TRENT","INDUSINDBK","GRASIM","CIPLA",
+    "DRREDDY","EICHERMOT","DIVISLAB","BPCL","IOC","HDFCLIFE","SBILIFE",
+    "HEROMOTOCO","APOLLOHOSP","NESTLEIND","BEL","CHOLAFIN","CANBK"
 ]
+TEJ_BASE = "https://api.tejhq.dev/v1"
+TEJ_API_KEY = os.getenv("TEJHQ_API_KEY", "").strip()  # optional; do not log key
+scan_lock = threading.Lock()
+scan_state = {"id":None,"state":"idle","side":"BTST","started":None,"finished":None,
+              "results":[],"errors":[],"scanned":0,"total":0,"provider":"TejHQ OHLCV (EOD)"}
 
-CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "1800"))
-REQUEST_DELAY = float(os.getenv("REQUEST_DELAY_SECONDS", "0.25"))
-CACHE, CACHE_LOCK = {}, threading.Lock()
-SCAN_STATE, SCAN_LOCK = {}, threading.Lock()
-SESSION = requests.Session()
-HEADERS = {"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36", "Accept":"application/json, text/plain, */*"}
-NSE_WARMED = False
-NSE_LOCK = threading.Lock()
+def fetch_ohlcv(symbol):
+    url = f"{TEJ_BASE}/ohlcv/nse/{symbol}"
+    headers = {"User-Agent":"Milind-BTST-STBT-Hunter-Pro/1.0"}
+    if TEJ_API_KEY:
+        headers["Authorization"] = f"Bearer {TEJ_API_KEY}"
+    response = requests.get(url, headers=headers, timeout=20)
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("data", payload.get("rows", [])) if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or len(rows) < 55:
+        raise ValueError(f"Insufficient daily candles ({len(rows) if isinstance(rows,list) else 0})")
+    df = pd.DataFrame(rows).rename(columns=lambda c: str(c).lower())
+    needed = ["close","high","low","volume"]
+    if any(c not in df.columns for c in needed): raise ValueError("Missing OHLCV fields")
+    for c in ["open","high","low","close","volume"]:
+        if c in df.columns: df[c] = pd.to_numeric(df[c], errors="coerce")
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df.sort_values("date")
+    return df.dropna(subset=needed).reset_index(drop=True)
 
-HTML = '''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta charset="utf-8"><title>MILIND BTST/STBT HUNTER PRO</title><style>*{box-sizing:border-box}body{margin:0;background:#071426;color:#edf3fb;font-family:Arial;padding:16px}.wrap{max-width:900px;margin:auto}.title{font-size:24px;font-weight:800}.title span{color:#f4bf58}.sub{color:#a8bad0;margin:8px 0 20px}.card{background:#142640;border:1px solid #2b4262;border-radius:20px;padding:20px;margin-bottom:16px}h2{margin:0 0 12px}.desc{color:#a8bad0;line-height:1.5}.buttons{display:flex;gap:10px;margin-top:16px}.side{flex:1;border:0;border-radius:12px;padding:15px;font-weight:bold;font-size:17px;background:#263d5d;color:white}.active,.scan{background:#1976e8}.scan{width:100%;border:0;border-radius:12px;padding:18px;margin-top:12px;color:white;font-weight:bold;font-size:18px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#142640;border:1px solid #2b4262;border-radius:14px;padding:14px;color:#a8bad0}.stat b{display:block;color:white;font-size:24px;margin-top:8px}.notice{background:#203a59;padding:14px;border-radius:12px;margin:15px 0;color:#f3c66a;display:none}.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:620px}th,td{text-align:left;padding:11px;border-bottom:1px solid #2b4262}th{color:#a8bad0}small{color:#a8bad0}@media(max-width:600px){.stats{grid-template-columns:1fr}}</style></head><body><div class="wrap"><div class="title">MILIND <span>BTST / STBT HUNTER PRO</span></div><div class="sub">NSE daily momentum scanner · Yahoo Finance removed · data can be delayed</div><div class="card"><h2>Scan BTST & STBT candidates</h2><div class="desc">EMA20/EMA50 trend, RSI14, relative volume and 20-session breakout/breakdown scoring. Scan runs in background to reduce timeout/502 errors.</div><div class="buttons"><button id="b" class="side active" onclick="pick('BTST')">🟢 BTST</button><button id="s" class="side" onclick="pick('STBT')">🔴 STBT</button></div><button id="scanbtn" class="scan" onclick="scan()">⚡ SCAN NOW</button><p id="loading" style="display:none">Scanning stocks in background… keep this page open.</p></div><div class="stats"><div class="stat">Symbols<b id="u">—</b></div><div class="stat">Data received<b id="r">—</b></div><div class="stat">Top candidates<b id="t">—</b></div></div><div id="n" class="notice"></div><div class="card tablewrap"><table><thead><tr><th>Rank</th><th>Symbol</th><th>Price</th><th>Signal</th><th>Score</th><th>RSI</th><th>Rel Vol</th></tr></thead><tbody id="rows"><tr><td colspan="7">Press SCAN NOW to begin.</td></tr></tbody></table></div><small>Method: EMA20/EMA50, RSI14, relative volume and 20-session breakout/breakdown. Confirm liquidity, news and risk independently; screening signals are not recommendations.</small></div><script>let side='BTST',poller=null;function pick(x){side=x;document.getElementById('b').classList.toggle('active',x==='BTST');document.getElementById('s').classList.toggle('active',x==='STBT')}function showError(msg){let n=document.getElementById('n');n.style.display='block';n.textContent=msg}async function scan(){if(poller)clearInterval(poller);document.getElementById('loading').style.display='block';document.getElementById('scanbtn').disabled=true;document.getElementById('scanbtn').textContent='⏳ SCANNING…';let rows=document.getElementById('rows');rows.innerHTML='<tr><td colspan="7">Starting background scan…</td></tr>';document.getElementById('n').style.display='none';try{let start=await fetch('/api/scan/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({side})});let raw=await start.text(),d;try{d=JSON.parse(raw)}catch(e){throw Error('Could not start scan (HTTP '+start.status+')')}if(!start.ok)throw Error(d.error||'Start scan failed');poller=setInterval(async()=>{try{let rr=await fetch('/api/scan/status?id='+encodeURIComponent(d.scan_id));let text=await rr.text(),st;try{st=JSON.parse(text)}catch(e){throw Error('Invalid status response')}if(st.state==='running'){rows.innerHTML='<tr><td colspan="7">Scanning '+st.completed+' / '+st.total+' symbols…</td></tr>';return}clearInterval(poller);poller=null;document.getElementById('loading').style.display='none';document.getElementById('scanbtn').disabled=false;document.getElementById('scanbtn').textContent='⚡ SCAN NOW';if(st.state==='failed'){showError(st.error||'Scan failed');rows.innerHTML='<tr><td colspan="7">Scan failed. Try later.</td></tr>';return}let result=st.result;document.getElementById('u').textContent=result.scanned;document.getElementById('r').textContent=result.received;document.getElementById('t').textContent=result.results.length;showError(result.side+' scan · '+result.timestamp+' · '+result.errors+' errors · Providers: '+(result.providers_used.join(', ')||'none')+' · '+result.cached+' cached');rows.innerHTML='';if(!result.results.length){rows.innerHTML='<tr><td colspan="7">No usable stock data. '+result.provider_status+'</td></tr>';return}result.results.forEach((x,i)=>{let tr=document.createElement('tr');tr.innerHTML='<td>'+(i+1)+'</td><td><b>'+x.symbol+'</b></td><td>₹'+x.price+'</td><td style="color:'+(side==='BTST'?'#5ce69c':'#ff697b')+'">'+x.signal+'</td><td><b>'+x.score+'/100</b></td><td>'+x.rsi+'</td><td>'+x.relvol+'x</td>';rows.appendChild(tr)})}catch(e){clearInterval(poller);poller=null;document.getElementById('loading').style.display='none';document.getElementById('scanbtn').disabled=false;document.getElementById('scanbtn').textContent='⚡ SCAN NOW';showError('Status check failed: '+e.message)}} ,2500)}catch(e){document.getElementById('loading').style.display='none';document.getElementById('scanbtn').disabled=false;document.getElementById('scanbtn').textContent='⚡ SCAN NOW';showError('Scan failed: '+e.message);rows.innerHTML='<tr><td colspan="7">Scan failed. Retry later.</td></tr>'}}</script></body></html>'''
+def calculate_rsi(series, period=14):
+    delta=series.diff(); gains=delta.clip(lower=0).rolling(period).mean(); losses=(-delta.clip(upper=0)).rolling(period).mean()
+    rs=gains/losses.replace(0,pd.NA)
+    return (100-(100/(1+rs))).fillna(50)
 
-
-def normalize_df(df):
-    if df is None or df.empty: return None
-    if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-    cols=["Close","High","Low","Volume"]
-    if not all(c in df.columns for c in cols): return None
-    out=df[cols].copy()
-    for c in cols: out[c]=pd.to_numeric(out[c],errors="coerce")
-    out=out.dropna(subset=["Close"]).sort_index()
-    return out if not out.empty else None
-
-
-def nse_data(symbol):
-    global NSE_WARMED
-    try:
-        with NSE_LOCK:
-            if not NSE_WARMED:
-                warm=SESSION.get("https://www.nseindia.com/",headers=HEADERS,timeout=10)
-                if warm.status_code in (403,429): return None,"NSE blocked"
-                NSE_WARMED=True
-        today=datetime.now().date(); start=today-timedelta(days=220)
-        url="https://www.nseindia.com/api/historical/cm/equity"
-        headers=dict(HEADERS);headers["Referer"]="https://www.nseindia.com/"
-        params={"symbol":symbol,"series":'["EQ"]',"from":start.strftime("%d-%m-%Y"),"to":today.strftime("%d-%m-%Y")}
-        r=SESSION.get(url,params=params,headers=headers,timeout=12)
-        if r.status_code in (403,429): return None,"NSE blocked/rate limited"
-        r.raise_for_status(); j=r.json(); data=j.get("data",[]) if isinstance(j,dict) else []
-        if not data:return None,None
-        rows=[]
-        for x in data:
-            rows.append({"Date":pd.to_datetime(x.get("CH_TIMESTAMP")),"Close":x.get("CH_CLOSING_PRICE"),"High":x.get("CH_TRADE_HIGH_PRICE"),"Low":x.get("CH_TRADE_LOW_PRICE"),"Volume":x.get("CH_TOT_TRADED_QTY")})
-        df=pd.DataFrame(rows).set_index("Date").sort_index(); df=normalize_df(df)
-        if df is not None and len(df)>=55:return df,"NSE historical API"
-    except Exception as e:
-        logging.info("NSE fetch failed for %s (%s)",symbol,type(e).__name__)
-    return None,None
-
-
-
-def alphavantage_data(symbol):
-    key=os.getenv("ALPHAVANTAGE_API_KEY","").strip()
-    if not key:return None,"Alpha Vantage key not configured"
-    try:
-        url="https://www.alphavantage.co/query"
-        params={"function":"TIME_SERIES_DAILY","symbol":symbol+".BSE","outputsize":"full","apikey":key}
-        r=SESSION.get(url,params=params,timeout=15,headers=HEADERS);r.raise_for_status();j=r.json();series=j.get("Time Series (Daily)")
-        if not series and ("Note" in j or "Information" in j):return None,"Alpha Vantage quota notice"
-        if not series:return None,None
-        rows=[]
-        for date,vals in series.items():rows.append({"Date":pd.to_datetime(date),"Close":vals.get("4. close"),"High":vals.get("2. high"),"Low":vals.get("3. low"),"Volume":vals.get("5. volume")})
-        df=pd.DataFrame(rows).set_index("Date").sort_index();df=normalize_df(df)
-        if df is not None and len(df)>=55:return df.tail(180),"Alpha Vantage"
-    except Exception as e:logging.info("Alpha Vantage failed for %s (%s)",symbol,type(e).__name__)
-    return None,None
-
-
-
-def get_stock_data(symbol):
-    # Yahoo is intentionally not imported or requested. NSE is primary; Alpha Vantage is optional.
-    for provider in (nse_data,alphavantage_data):
-        try:
-            df,name=provider(symbol)
-            if df is not None:return df,name
-        except Exception:logging.exception("Provider exception: %s for %s",provider.__name__,symbol)
-    return None,"All configured providers unavailable"
-
-
-def scan_stock(symbol,side):
-    now=time.time()
-    with CACHE_LOCK: cached=CACHE.get(symbol)
-    if cached and now-cached["time"]<CACHE_TTL:
-        df=cached["df"].copy();provider=cached["provider"];was_cached=True
-    else:
-        df,provider=get_stock_data(symbol);was_cached=False
-        if df is not None:
-            with CACHE_LOCK:CACHE[symbol]={"time":now,"df":df.copy(),"provider":provider}
-        if REQUEST_DELAY>0:time.sleep(REQUEST_DELAY)
-    if df is None or len(df)<55:return None,provider,was_cached
-    c=df["Close"].dropna();h=df["High"].dropna();l=df["Low"].dropna();v=df["Volume"].dropna()
-    if len(c)<55 or len(v)<22:return None,provider,was_cached
-    last=float(c.iloc[-1]);ema20=float(c.ewm(span=20,adjust=False).mean().iloc[-1]);ema50=float(c.ewm(span=50,adjust=False).mean().iloc[-1])
-    delta=c.diff();gain=delta.clip(lower=0).rolling(14).mean();loss=(-delta.clip(upper=0)).rolling(14).mean();rs=gain/loss.replace(0,float("nan"));rsi_s=(100-100/(1+rs)).dropna();rsi=float(rsi_s.iloc[-1]) if not rsi_s.empty else 50.0
-    if pd.isna(rsi):rsi=50.0
-    avgvol=float(v.iloc[-21:-1].mean());relvol=float(v.iloc[-1]/avgvol) if avgvol>0 else 0.0
-    recent_high=float(h.iloc[-21:-1].max());recent_low=float(l.iloc[-21:-1].min());score=0
+def analyze_stock(symbol, side):
+    df=fetch_ohlcv(symbol)
+    close,high,low,vol=df.close,df.high,df.low,df.volume
+    df["ema20"]=close.ewm(span=20,adjust=False).mean(); df["ema50"]=close.ewm(span=50,adjust=False).mean()
+    df["rsi14"]=calculate_rsi(close); df["avgvol20"]=vol.rolling(20).mean(); df["relvol"]=vol/df.avgvol20.replace(0,pd.NA)
+    last,prev=df.iloc[-1],df.iloc[-2]
+    recent_high=high.iloc[-21:-1].max(); recent_low=low.iloc[-21:-1].min()
+    price=float(last.close); e20=float(last.ema20); e50=float(last.ema50); rsi=float(last.rsi14)
+    rv=float(last.relvol) if pd.notna(last.relvol) else 0.0; pct=(price/float(prev.close)-1)*100
+    score=0; reasons=[]
     if side=="BTST":
-        if last>ema20:score+=20
-        if ema20>ema50:score+=20
-        if 50<=rsi<=70:score+=20
-        elif rsi>70:score+=10
-        if relvol>=1.5:score+=20
-        elif relvol>=1.1:score+=10
-        if last>recent_high:score+=20
-        signal="BTST CANDIDATE" if score>=60 else "WATCH"
+        if price>e20: score+=20; reasons.append("Price above EMA20")
+        if e20>e50: score+=20; reasons.append("EMA20 above EMA50")
+        if 52<=rsi<=70: score+=15; reasons.append("RSI bullish zone")
+        if rv>=1.2: score+=15; reasons.append("Relative volume ≥1.2")
+        if price>=recent_high: score+=20; reasons.append("20-day high breakout")
+        if pct>0: score+=10; reasons.append("Positive daily momentum")
     else:
-        if last<ema20:score+=20
-        if ema20<ema50:score+=20
-        if 30<=rsi<=50:score+=20
-        elif rsi<30:score+=10
-        if relvol>=1.5:score+=20
-        elif relvol>=1.1:score+=10
-        if last<recent_low:score+=20
-        signal="STBT CANDIDATE" if score>=60 else "WATCH"
-    return {"symbol":symbol,"price":round(last,2),"signal":signal,"score":score,"rsi":round(rsi,1),"relvol":round(relvol,2)},provider,was_cached
+        if price<e20: score+=20; reasons.append("Price below EMA20")
+        if e20<e50: score+=20; reasons.append("EMA20 below EMA50")
+        if 30<=rsi<=48: score+=15; reasons.append("RSI bearish zone")
+        if rv>=1.2: score+=15; reasons.append("Relative volume ≥1.2")
+        if price<=recent_low: score+=20; reasons.append("20-day low breakdown")
+        if pct<0: score+=10; reasons.append("Negative daily momentum")
+    return {"symbol":symbol,"price":round(price,2),"change_pct":round(pct,2),"rsi":round(rsi,1),
+            "relvol":round(rv,2),"ema20":round(e20,2),"ema50":round(e50,2),"score":score,
+            "signal":side,"reasons":reasons,"data_date":str(last.get("date",""))[:10]}
 
-
-def run_scan(scan_id,side):
-    found=[];errors=0;providers=set();cached_count=0;completed=0
-    with SCAN_LOCK:SCAN_STATE[scan_id].update({"state":"running","total":len(UNIVERSE),"completed":0})
+def scan_worker(scan_id,side):
+    global scan_state
+    results=[]; errors=[]; total=len(UNIVERSE)
+    with scan_lock:
+        scan_state.update({"id":scan_id,"state":"running","side":side,"started":datetime.utcnow().isoformat(),
+                         "finished":None,"results":[],"errors":[],"scanned":0,"total":total})
     for symbol in UNIVERSE:
-        try:
-            result,provider,cached=scan_stock(symbol,side)
-            if cached:cached_count+=1
-            if result:
-                found.append(result)
-                if provider:providers.add(provider)
-            else:errors+=1
-        except Exception:
-            errors+=1;logging.exception("Scan failed for symbol %s",symbol)
-        completed+=1
-        with SCAN_LOCK:SCAN_STATE[scan_id]["completed"]=completed
-    found.sort(key=lambda x:x["score"],reverse=True)
-    status="; ".join(sorted(providers)) if providers else "No provider returned usable stock data"
-    result={"side":side,"scanned":completed,"received":len(found),"errors":errors,"timestamp":datetime.now().strftime("%d-%b-%Y %H:%M"),"providers_used":sorted(providers),"provider_status":status,"cached":cached_count,"results":found[:10]}
-    with SCAN_LOCK:SCAN_STATE[scan_id].update({"state":"done","result":result})
-
+        try: results.append(analyze_stock(symbol,side))
+        except Exception as exc: errors.append({"symbol":symbol,"error":str(exc)[:160]})
+        with scan_lock:
+            scan_state["scanned"]=len(results)+len(errors)
+            scan_state["results"]=sorted(results,key=lambda x:x["score"],reverse=True)[:10]
+            scan_state["errors"]=errors[-10:]
+        time.sleep(0.12)
+    with scan_lock:
+        scan_state.update({"state":"completed","finished":datetime.utcnow().isoformat(),
+                         "results":sorted(results,key=lambda x:x["score"],reverse=True)[:10],
+                         "errors":errors,"scanned":total,"total":total})
+    logging.info("Scan finished: %d successful / %d failed",len(results),len(errors))
 
 @app.route("/")
-def home():return Response(HTML,mimetype="text/html")
-
+def home():
+    return '''<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MILIND BTST/STBT HUNTER PRO</title><style>
+body{margin:0;background:#0b1220;color:#e9f0ff;font-family:Arial}header{padding:18px;background:#121d31;border-bottom:1px solid #283852}
+h1{font-size:20px;margin:0;color:#67d6ff}.sub{color:#9fb2cc;font-size:12px;margin-top:5px}main{padding:14px;max-width:850px;margin:auto}
+.controls{display:flex;gap:10px;margin:12px 0}button{border:0;border-radius:10px;padding:14px;flex:1;font-weight:bold;color:#08121f;background:#67d6ff}
+button.secondary{background:#ffb86b}.status{background:#131e31;padding:12px;border-radius:12px;margin:12px 0;color:#a9bdd8}
+.card{background:#142139;border:1px solid #253752;border-radius:12px;padding:13px;margin:10px 0}.row{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.symbol{font-size:17px;font-weight:bold}.score{color:#67d6ff;font-weight:bold}small{color:#a7bad4}.pill{font-size:11px;background:#263852;padding:4px 7px;border-radius:7px}
+.good{color:#72e2a5}.bad{color:#ff8d94}</style></head><body><header><h1>MILIND BTST/STBT HUNTER PRO</h1><div class="sub">Daily EOD scanner • TejHQ NSE data</div></header>
+<main><div class="controls"><button onclick="startScan('BTST')">SCAN BTST</button><button class="secondary" onclick="startScan('STBT')">SCAN STBT</button></div>
+<div id="status" class="status">Ready. Tap BTST or STBT to scan.</div><div id="results"></div></main>
+<script>let activeId=null;async function startScan(side){document.getElementById('results').innerHTML='';document.getElementById('status').innerText='Starting '+side+' scan…';
+try{let r=await fetch('/api/scan/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({side})});let d=await r.json();if(!r.ok){document.getElementById('status').innerText=d.error||'Cannot start';return;}activeId=d.id;poll();}catch(e){document.getElementById('status').innerText='Network error: '+e;}}
+async function poll(){if(!activeId)return;try{let r=await fetch('/api/scan/status?id='+encodeURIComponent(activeId));let d=await r.json();
+document.getElementById('status').innerText=`${d.side} • ${d.state} • ${d.scanned}/${d.total} scanned • success ${d.success_count} • errors ${d.error_count} • ${d.provider}`;
+document.getElementById('results').innerHTML=(d.results||[]).map(x=>`<div class="card"><div class="row"><span class="symbol">${x.symbol}</span><span class="score">Score ${x.score}/100</span></div>
+<div class="row"><span>₹${x.price} <span class="${x.change_pct>=0?'good':'bad'}">${x.change_pct}%</span></span><span class="pill">${x.signal}</span></div>
+<small>RSI ${x.rsi} • RelVol ${x.relvol} • EMA20 ${x.ema20} • EMA50 ${x.ema50}</small><p>${(x.reasons||[]).join(' · ')||'No criteria matched'}</p><small>Data date: ${x.data_date}</small></div>`).join('');
+if(d.state==='running')setTimeout(poll,1800);}catch(e){document.getElementById('status').innerText='Polling error: '+e;}}</script></body></html>'''
 
 @app.route("/api/scan/start",methods=["POST"])
 def start_scan():
-    body=request.get_json(silent=True) or {};side=str(body.get("side","BTST")).upper()
-    if side not in ("BTST","STBT"):return jsonify({"error":"Invalid side; use BTST or STBT"}),400
-    with SCAN_LOCK:
-        # Avoid starting overlapping full scans
-        for sid,state in SCAN_STATE.items():
-            if state.get("state")=="running":return jsonify({"error":"A scan is already running","scan_id":sid}),409
-        scan_id=str(int(time.time()*1000));SCAN_STATE[scan_id]={"state":"queued","completed":0,"total":len(UNIVERSE)}
-    threading.Thread(target=run_scan,args=(scan_id,side),daemon=True).start()
-    return jsonify({"scan_id":scan_id,"state":"queued"}),202
+    side=(request.json or {}).get("side","BTST").upper()
+    if side not in ("BTST","STBT"): return jsonify({"error":"side must be BTST or STBT"}),400
+    with scan_lock:
+        if scan_state.get("state")=="running": return jsonify({"error":"A scan is already running","id":scan_state["id"]}),409
+    scan_id=str(int(time.time()*1000)); threading.Thread(target=scan_worker,args=(scan_id,side),daemon=True).start()
+    return jsonify({"id":scan_id,"state":"started","side":side})
 
 
 @app.route("/api/scan/status")
 def scan_status():
-    scan_id=request.args.get("id","")
-    with SCAN_LOCK:state=SCAN_STATE.get(scan_id)
-    if not state:return jsonify({"error":"Unknown scan id"}),404
-    return jsonify(state)
+    scan_id=request.args.get("id")
+    with scan_lock:
+        if scan_id and scan_state.get("id")!=scan_id: return jsonify({"error":"Scan id not found"}),404
+        data=dict(scan_state); data["success_count"]=len(data.get("results",[])); data["error_count"]=len(data.get("errors",[]))
+    return jsonify(data)
 
 
 @app.route("/health")
-def health():return jsonify({"status":"ok","service":"MILIND BTST/STBT Hunter","yahoo":"removed"})
-
+def health():
+    return jsonify({"ok":True,"provider":"TejHQ OHLCV EOD","key_configured":bool(TEJ_API_KEY),
+                   "universe_size":len(UNIVERSE),"scan_state":scan_state.get("state")})
 
 if __name__=="__main__":
-    app.run(host="0.0.0.0",port=int(os.getenv("PORT","10000")))
+    app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")))
