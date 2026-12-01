@@ -165,7 +165,7 @@ def analyze_stock(symbol,side):
         data_age_days=(datetime.now(IST).date()-pd.Timestamp(data_date).date()).days
     except Exception:
         data_age_days=999
-    fresh=data_age_days<=1  # allows weekends/short exchange holidays; stale candidates are excluded below
+    fresh=data_age_days<=0  # allows weekends/short exchange holidays; stale candidates are excluded below
     risk=abs(price-sl); rr1=abs(t1-price)/risk if risk else 0; rr2=abs(t2-price)/risk if risk else 0
     if not fresh: reasons.append(f"STALE DATA: {data_age_days} calendar days old")
     return {"symbol":symbol,"price":round(price,2),"change_pct":round(pct,2),"rsi":round(rsi,1),"relvol":round(rv,2),"ema20":round(e20,2),"ema50":round(e50,2),"score":score,"setup":setup,"signal":side,"entry":round(price,2),"stop_loss":round(sl,2),"target1":round(t1,2),"target2":round(t2,2),"atr14":round(atr,2),"rr1":round(rr1,2),"rr2":round(rr2,2),"reasons":reasons,"data_date":data_date,"data_age_days":data_age_days,"fresh":fresh,"provider":provider}
