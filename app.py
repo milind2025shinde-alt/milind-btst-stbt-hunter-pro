@@ -183,6 +183,8 @@ def scan_worker(scan_id,side):
             errors.append({"symbol":symbol,"error":str(exc)[:180]}); logging.warning("EOD failed %s: %s",symbol,str(exc)[:180])
         with scan_lock: scan_state.update({"scanned":i+1,"results":sorted(results,key=lambda x:x["score"],reverse=True)[:10],"errors":errors[-20:],"success_count":len(results),"error_count":len(errors)})
         if i<total-1: time.sleep(1.2)
+        partial_results=sorted(results,key=lambda x:x["score"],reverse=True)
+        save_candidates(side,partial_results,datetime.now(IST).strftime("%Y-%m-%d"))
     sorted_results=sorted(results,key=lambda x:x["score"],reverse=True)
     scan_date=datetime.now(IST).strftime("%Y-%m-%d")
     save_candidates(side,sorted_results,scan_date)
